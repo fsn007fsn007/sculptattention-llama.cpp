@@ -1,0 +1,1259 @@
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 9a824d4..fdc48c0 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -417,6 +417,7 @@ extern "C" {
+         GGML_OP_DSV4_HC_PRE,
+         GGML_OP_DSV4_HC_POST,
+         GGML_OP_TOP_K_MASK,
++        GGML_OP_SCULPT_MASK,
+ 
+         GGML_OP_UNARY,
+ 
+@@ -2619,6 +2620,30 @@ extern "C" {
+             struct ggml_tensor  * blocks,
+             struct ggml_tensor  * extra);
+ 
++    // SculptAttention training-free sparse attention for prefill (CUDA only).
++    // Writes the kept-key index lists of every 8-query tile per KV head, in the flash attention sparse layout:
++    // [n_kv_head][ceil(n_tokens/8)][n_kv_max] (padding -1), then [n_kv_head][ceil(n_tokens/8)] counts.
++    // Attach the result as src[8] of a GGML_OP_FLASH_ATTN_EXT whose op param 4 (n_kv_max per query) is n_kv_max/8.
++    //
++    // q:    [D, n_tokens, n_grp, n_kv_head] f32, queries grouped by KV head (head h = g*n_grp + j)
++    // k:    [D, n_kv, 1, n_kv_head]    f16, the layer's K cache (cell index == position assumed)
++    // pos:  [n_tokens]                 i32, absolute positions of the query rows (ascending, contiguous)
++    // kv_cap: total cells of the K cache (per-layer summaries of finalised segments are cached across micro-batches)
++    GGML_API struct ggml_tensor * ggml_sculpt_mask(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * pos,
++            int32_t               seg_pages,
++            int32_t               hot_pages,
++            int32_t               local_pages,
++            int32_t               x_permille,
++            int32_t               f_per1024,
++            int32_t               seed,
++            int32_t               dense_kv_threshold,
++            int32_t               n_kv_max,
++            int32_t               kv_cap);
++
+     // custom operators
+ 
+     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 101eae6..887a85c 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -1096,6 +1096,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+     }
+ 
+     if (galloc->n_nodes != graph->n_nodes) {
++        if (getenv("GGML_ALLOC_DEBUG")) { GGML_LOG_INFO("%s: n_nodes %d -> %d\n", __func__, galloc->n_nodes, graph->n_nodes); }
+ #ifndef NDEBUG
+         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
+ #endif
+@@ -1114,6 +1115,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+         struct node_alloc * node_alloc = &galloc->node_allocs[i];
+ 
+         if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
++            if (getenv("GGML_ALLOC_DEBUG")) { GGML_LOG_INFO("%s: node %s (%s) is not valid\n", __func__, node->name, ggml_op_desc(node)); }
+ #ifndef NDEBUG
+             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
+ #endif
+@@ -1126,6 +1128,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
+                 continue;
+             }
+             if (!ggml_gallocr_node_needs_realloc(galloc, src, &node_alloc->src[j])) {
++                if (getenv("GGML_ALLOC_DEBUG")) { GGML_LOG_INFO("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name); }
+ #ifndef NDEBUG
+                 GGML_LOG_DEBUG("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name);
+ #endif
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index dc1a349..9b5156f 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -2304,6 +2304,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+             {
+                 ggml_compute_forward_top_k_mask(params, tensor);
+             } break;
++        case GGML_OP_SCULPT_MASK:
++            {
++                GGML_ABORT("GGML_OP_SCULPT_MASK is implemented for CUDA only");
++            }
+         case GGML_OP_MAP_CUSTOM1:
+             {
+                 ggml_compute_forward_map_custom1(params, tensor);
+@@ -2490,6 +2494,10 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
+             {
+                 n_tasks = n_threads;
+             } break;
++        case GGML_OP_SCULPT_MASK:
++            {
++                n_tasks = 1;
++            } break;
+         case GGML_OP_REPEAT:
+         case GGML_OP_REPEAT_BACK:
+         case GGML_OP_LEAKY_RELU:
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index bd05bfb..b2ae484 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -441,6 +441,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+     }
+ 
+     switch (op->op) {
++        case GGML_OP_SCULPT_MASK:
++            return false; // CUDA only
+         case GGML_OP_FLASH_ATTN_EXT:
+             // Q is read as F32 (a BF16 Q is not supported yet)
+             return op->src[0]->type == GGML_TYPE_F32 && (!ggml_flash_attn_ext_has_bias(op) || ggml_flash_attn_ext_bias_is_indexed(op));
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 6c1ec0b..5e0eb42 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -807,6 +807,10 @@ void launch_fattn(
+     size_t nb22 = V->nb[2];
+     size_t nb23 = V->nb[3];
+ 
++    // SculptAttention index lists (src[8]) require the sparse kernel
++    const ggml_tensor * sculpt_idx = dst->src[8];
++    GGML_ASSERT(sculpt_idx == nullptr || !use_sparse || ncols1 == 8);
++
+     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
+     int32_t n_kv_max = 0;
+     size_t  n_lists  = 0;
+@@ -815,15 +819,24 @@ void launch_fattn(
+         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
+         GGML_ASSERT(n_kv_max_query > 0);
+         n_kv_max = std::min<int64_t>(K->ne[1], int64_t(ncols1)*n_kv_max_query);
++        if (sculpt_idx) {
++            n_kv_max = ncols1*n_kv_max_query; // fixed list stride (sized from the cache capacity)
++        }
+ 
+         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
+ 
++        if (sculpt_idx) {
++            // SculptAttention: index lists and counts precomputed by GGML_OP_SCULPT_MASK in the same layout
++            GGML_ASSERT(ggml_nelements(sculpt_idx) == int64_t(n_kv_max)*int64_t(n_lists) + int64_t(n_lists));
++        } else {
+         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
+         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
++        }
+     }
++    int * sparse_ptr = sculpt_idx && use_sparse ? (int *) sculpt_idx->data : KV_max.ptr;
+ 
+     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
+-    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
++    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? sparse_ptr : nullptr;
+     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
+ 
+     if (need_f16_K && K->type != GGML_TYPE_F16) {
+@@ -1067,7 +1080,7 @@ void launch_fattn(
+         (const char *) V_data,
+         mask ? ((const half *) mask->data) : nullptr,
+         sinks ? ((const float *) sinks->data) : nullptr,
+-        KV_max.ptr,
++        use_sparse ? sparse_ptr : KV_max.ptr,
+         kv_rows ? (const int *) kv_rows->data : nullptr,
+         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+diff --git a/ggml/src/ggml-cuda/fattn-mma-f16.cuh b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+index 52f6e74..1e85bb4 100644
+--- a/ggml/src/ggml-cuda/fattn-mma-f16.cuh
++++ b/ggml/src/ggml-cuda/fattn-mma-f16.cuh
+@@ -1915,7 +1915,8 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
+     return (DKQ == 512 && DV == 512 && ncols1 == 1 && ncols2 == 8) ||
+            (DKQ == 576 && DV == 512 && ncols1 == 1 && ncols2 == 16) ||
+            (DKQ == 256 && DV == 256 && ncols1 == 1 && ncols2 == 8) ||
+-           (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
++           (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8) ||
++           (DKQ == 128 && DV == 128 && ncols1 == 8 && ncols2 == 8); // SculptAttention prefill (wide sparse gather)
+ }
+ 
+ template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, ggml_type type_K, ggml_type type_V>
+@@ -2234,7 +2235,7 @@ void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context & ctx,
+     if (logit_softcap == 0.0f) {
+         constexpr bool use_logit_softcap = false;
+ #if !defined(GGML_USE_MUSA)
+-        if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
++        if constexpr (!bias_indexed && ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2)) {
+             if (ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
+                 constexpr bool use_sparse_kernel = true;
+                 fattn_kernel = flash_attn_ext_f16<DKQ, DV, ncols1, ncols2, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse_kernel, type_K, type_V>;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 2460f38..99826bd 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -468,10 +468,31 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
+         return false;
+     }
+ 
++    // SculptAttention: precomputed index lists are laid out for the wide (8-query) sparse tile
++    if (dst->src[8]) {
++        // LLAMA_SCULPT_FORCE_SPARSE=1: always gather; default: gather only when the kept set is <= 1/2 of the cells,
++        // otherwise the dense kernel runs with the plain causal mask (exact attention for that micro-batch)
++        static const bool force = getenv("LLAMA_SCULPT_FORCE_SPARSE") != nullptr;
++        static const bool never = getenv("LLAMA_SCULPT_NO_GATHER") != nullptr; // diagnostics: run the dense kernel
++        if (never) {
++            return false;
++        }
++        // per-row bound for the current number of cells (same formula as llama_build_attn_sculpt, without the capacity)
++        const int32_t * sp = (const int32_t *) dst->src[8]->op_params; // 128, G, h, W, x, f, seed, thr, nkvmax, ncap
++        const int64_t n_kv = dst->src[1]->ne[1], BN = 128, N = BN*sp[1];
++        int64_t bound = N + (n_kv/N + 1)*BN*sp[2] + ((int64_t(sp[4])*(n_kv/BN + 1) + 500)/1000 + 1)*BN + (sp[3] + sp[1] + 1)*BN;
++        bound = std::max<int64_t>(bound, std::min<int64_t>(n_kv, sp[7] + 256));
++        return ncols1 == 8 && (force || n_kv >= 2*bound);
++    }
++
+     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
+ 
+     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
+     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
++    if (n_kv_max > 0 && getenv("LLAMA_SCULPT_DEBUG")) {
++        fprintf(stderr, "fattn sparse? ncols1=%d ncols2=%d n_kv_max=%d n_gather=%lld Kne1=%lld Qne=%lld,%lld,%lld,%lld mne=%lld,%lld,%lld,%lld src5=%p mb=%f sc=%f turing=%d\n", ncols1, ncols2, n_kv_max, (long long) n_gather, (long long) K->ne[1],
++            (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3], (long long) mask->ne[0], (long long) mask->ne[1], (long long) mask->ne[2], (long long) mask->ne[3], (void *) dst->src[5], max_bias, logit_softcap, (int) turing_mma_available(cc));
++    }
+ 
+     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
+         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e57a2c3..f9ea415 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -70,6 +70,7 @@
+ #include "ggml-cuda/fill.cuh"
+ #include "ggml-cuda/lightning-indexer.cuh"
+ #include "ggml-cuda/top-k-mask.cuh"
++#include "ggml-cuda/sculpt.cuh"
+ #include "ggml.h"
+ 
+ #include <algorithm>
+@@ -81,6 +82,7 @@
+ #include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
++#include <chrono>
+ #include <cfloat>
+ #include <initializer_list>
+ #include <limits>
+@@ -1956,6 +1958,47 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
+ //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
+ //}
+ 
++// SculptAttention instrumentation: GGML_CUDA_OP_TIMING=1 (needs GGML_CUDA_DISABLE_GRAPHS=1) syncs and times every op,
++// grouped by op type (flash attention split by K length bucket is not needed); totals printed at exit.
++struct ggml_cuda_op_timing {
++    double ms[GGML_OP_COUNT + 1] = {0};
++    long   n [GGML_OP_COUNT + 1] = {0};
++    ~ggml_cuda_op_timing() {
++        double tot = 0;
++        for (int i = 0; i < GGML_OP_COUNT; ++i) tot += ms[i];
++        if (tot <= 0) return;
++        fprintf(stderr, "op_timing: total %.1f ms\n", tot);
++        for (int i = 0; i < GGML_OP_COUNT; ++i) {
++            if (ms[i] > 0.005*tot) fprintf(stderr, "op_timing: %-20s %10.1f ms %5.1f%% n=%ld\n", ggml_op_name((ggml_op) i), ms[i], 100*ms[i]/tot, n[i]);
++        }
++    }
++};
++static ggml_cuda_op_timing g_cuda_op_timing;
++static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst);
++static bool ggml_cuda_compute_forward_timed(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
++    static const bool on = getenv("GGML_CUDA_OP_TIMING") != nullptr;
++    static const bool host = getenv("GGML_CUDA_OP_HOSTTIMING") != nullptr; // CPU-side launch cost only, no sync
++    if (host) {
++        const auto h0 = std::chrono::high_resolution_clock::now();
++        const bool okh = ggml_cuda_compute_forward(ctx, dst);
++        const auto h1 = std::chrono::high_resolution_clock::now();
++        g_cuda_op_timing.ms[dst->op] += std::chrono::duration<double, std::milli>(h1 - h0).count();
++        g_cuda_op_timing.n[dst->op]  += 1;
++        return okh;
++    }
++    if (!on) {
++        return ggml_cuda_compute_forward(ctx, dst);
++    }
++    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++    const auto t0 = std::chrono::high_resolution_clock::now();
++    const bool ok = ggml_cuda_compute_forward(ctx, dst);
++    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++    const auto t1 = std::chrono::high_resolution_clock::now();
++    g_cuda_op_timing.ms[dst->op] += std::chrono::duration<double, std::milli>(t1 - t0).count();
++    g_cuda_op_timing.n[dst->op]  += 1;
++    return ok;
++}
++
+ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+     switch (dst->op) {
+         case GGML_OP_ARGMAX:
+@@ -2307,6 +2350,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_TOP_K_MASK:
+             ggml_cuda_op_top_k_mask(ctx, dst);
+             break;
++        case GGML_OP_SCULPT_MASK:
++            ggml_cuda_op_sculpt_mask(ctx, dst);
++            break;
+         case GGML_OP_CUSTOM:
+             if (!ggml_cuda_op_internal(ctx, dst)) {
+                 return false;
+@@ -2849,7 +2895,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 GGML_UNUSED(integrated);
+ #endif  // NDEBUG
+ 
+-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
++                bool ok = ggml_cuda_compute_forward_timed(*cuda_ctx, node);
+                 if (!ok) {
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+@@ -4094,6 +4140,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
+         case GGML_OP_TOP_K_MASK:
+             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
++        case GGML_OP_SCULPT_MASK:
++            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F16 && op->src[0]->ne[0] == 128;
+         case GGML_OP_CUSTOM:
+             return ggml_cuda_internal_op_supported(op);
+         case GGML_OP_SLEEP:
+diff --git a/ggml/src/ggml-cuda/sculpt.cu b/ggml/src/ggml-cuda/sculpt.cu
+new file mode 100644
+index 0000000..caf9583
+--- /dev/null
++++ b/ggml/src/ggml-cuda/sculpt.cu
+@@ -0,0 +1,679 @@
++// SculptAttention for llama.cpp (https://github.com/fsn007fsn007/sculptattention).
++// Port of the selection rule of the reference Triton kernel (triton::sculpt_sdpa).
++//
++// v2 (round 2): instead of a dense per-head mask, this op writes the kept-key index lists of every 8-query tile
++// directly in the layout of the flash attention sparse path (lists, then counts). Hot keys and page representatives
++// of finalised segments are cached per layer across micro-batches (reset when the batch starts at position 0).
++#include "sculpt.cuh"
++
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <unordered_map>
++
++#define SC_BN 128
++#define SC_D  128
++#define SC_TILE 8
++#define SC_MAX_UNITS 34 // micro-batch <= 4096 tokens
++
++static __device__ __forceinline__ uint32_t sc_hash32(uint32_t seed, uint32_t g, uint32_t t) {
++    uint32_t h = seed * 0x1E3779B1u + g * 0x05EBCA77u + t * 0x42B2AE3Du + 0x27D4EB2Fu;
++    h ^= h >> 15;
++    h *= 0x2C1B3C6Du;
++    h ^= h >> 12;
++    h *= 0x297A2D39u;
++    h ^= h >> 15;
++    return h;
++}
++
++struct sc_params {
++    int G, h, W, x, f, seed, thr;
++    int n_kv, n_tok, H_kv, n_grp, npage, nunits, nseg, ntiles, nkvmax;
++    int ncap, npcap, nsegcap;   // capacities of the persistent cache
++};
++
++struct sc_call {
++    int q_start, kv_len, t0, t1, Lp_max, used_max, s_done;
++    bool sparse_call;
++};
++
++static __device__ __forceinline__ sc_call sc_get_call(const int32_t * pos, const int32_t * state, const sc_params & p) {
++    sc_call c;
++    c.q_start     = pos[0];
++    c.kv_len      = pos[p.n_tok - 1] + 1;
++    c.t0          = c.q_start / SC_BN;
++    c.t1          = (c.kv_len - 1) / SC_BN;
++    c.Lp_max      = (max(c.t1 - p.W, 0) / p.G) * p.G;
++    c.used_max    = max(c.Lp_max / p.G - 1, 0);
++    c.sparse_call = c.kv_len > p.thr;
++    c.s_done      = c.q_start == 0 ? 0 : state[0];   // far segments 1..s_done are cached from earlier micro-batches
++    return c;
++}
++
++// float -> uint32 with the same ordering
++static __device__ __forceinline__ uint32_t sc_ord(float v) {
++    const uint32_t u = __float_as_uint(v);
++    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
++}
++
++// ascending bitonic sort of n (power of 2) keys in shared memory
++static __device__ void sc_bitonic(uint64_t * a, const int n) {
++    for (int k = 2; k <= n; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            for (int i = threadIdx.x; i < n; i += blockDim.x) {
++                const int l = i ^ j;
++                if (l > i) {
++                    const bool up = (i & k) == 0;
++                    const uint64_t ai = a[i], al = a[l];
++                    if ((ai > al) == up) {
++                        a[i] = al;
++                        a[l] = ai;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++}
++
++// exclusive block scan of one int per thread (blockDim.x <= 1024); returns the exclusive prefix, *total = sum
++static __device__ int sc_block_scan(int v, int * scan, int * total) {
++    scan[threadIdx.x] = v;
++    __syncthreads();
++    for (int off = 1; off < (int) blockDim.x; off <<= 1) {
++        const int a = threadIdx.x >= off ? scan[threadIdx.x - off] : 0;
++        __syncthreads();
++        scan[threadIdx.x] += a;
++        __syncthreads();
++    }
++    const int incl = scan[threadIdx.x];
++    *total = scan[blockDim.x - 1];
++    __syncthreads();
++    return incl - v;
++}
++
++// is page pg in a far segment that has to be (re)computed in this call?
++static __device__ __forceinline__ bool sc_new_far_page(const int pg, const sc_call & c, const sc_params & p) {
++    const int s = pg / p.G;
++    return c.sparse_call && s >= 1 && s <= c.used_max && s > c.s_done;
++}
++
++// K1a: per-page key sums of the new far segments (feed the segment means)
++static __global__ void sc_page_sum(const half * K, const int64_t sk1, const int64_t sk3, const int32_t * pos, const int32_t * state,
++        float * psum, const sc_params p) {
++    const int pg = blockIdx.x, g = blockIdx.y, d = threadIdx.x;
++    const sc_call c = sc_get_call(pos, state, p);
++    if (!sc_new_far_page(pg, c, p)) {
++        return;
++    }
++    const half * Kp = K + g*sk3 + int64_t(pg)*SC_BN*sk1;
++    float acc = 0.0f;
++    for (int r = 0; r < SC_BN; ++r) {
++        acc += __half2float(Kp[int64_t(r)*sk1 + d]);
++    }
++    psum[(int64_t(g)*p.npage + pg)*SC_D + d] = acc;
++}
++
++// K1b: squared distance of every new far key from its segment mean (as an ordered uint32)
++static __global__ void sc_seg_dist(const half * K, const int64_t sk1, const int64_t sk3, const int32_t * pos, const int32_t * state,
++        const float * psum, uint32_t * dord, const sc_params p) {
++    __shared__ float mu[SC_D];
++    const int pg = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
++    const sc_call c = sc_get_call(pos, state, p);
++    if (!sc_new_far_page(pg, c, p)) {
++        return;
++    }
++    const int s = pg / p.G;
++    {
++        float acc = 0.0f;
++        for (int q = 0; q < p.G; ++q) {
++            acc += psum[(int64_t(g)*p.npage + s*p.G + q)*SC_D + tid];
++        }
++        mu[tid] = acc / (SC_BN * p.G);
++    }
++    __syncthreads();
++    const half2 * row = (const half2 *) (K + g*sk3 + (int64_t(pg)*SC_BN + tid)*sk1);
++    float dist = 0.0f;
++#pragma unroll 8
++    for (int d2 = 0; d2 < SC_D/2; ++d2) {
++        const float2 v = __half22float2(row[d2]);
++        const float a = v.x - mu[2*d2 + 0];
++        const float b = v.y - mu[2*d2 + 1];
++        dist += a*a + b*b;
++    }
++    dord[int64_t(g)*p.n_kv + int64_t(pg)*SC_BN + tid] = sc_ord(dist);
++}
++
++// K1c: hot keys of each new far segment: the 128*h keys farthest from the segment mean (ties: lower position).
++// Writes hot flags, the ascending absolute hot positions of the segment and per-page hot counts/offsets.
++static __global__ void sc_seg_hot(const uint32_t * dord, const int32_t * pos, const int32_t * state,
++        uint8_t * hot, int32_t * hot_idx, int32_t * hpc, int32_t * hpo, const sc_params p) {
++    extern __shared__ uint32_t od[];            // N values, then blockDim.x ints for the scan
++    __shared__ int cnt;
++    __shared__ int pcount[64];
++
++    const int s = blockIdx.x;
++    const int g = blockIdx.y;
++    const sc_call c = sc_get_call(pos, state, p);
++    if (!c.sparse_call || s == 0 || s > c.used_max || s <= c.s_done) {
++        return;
++    }
++    const int N = SC_BN * p.G;
++    int * scan = reinterpret_cast<int *>(od + N);
++    for (int i = threadIdx.x; i < N; i += blockDim.x) {
++        od[i] = dord[int64_t(g)*p.n_kv + int64_t(s)*N + i];
++    }
++    if (threadIdx.x < 64) {
++        pcount[threadIdx.x] = 0;
++    }
++    __syncthreads();
++
++    // bisection for the nh-th largest value, then ties by index
++    const int nh  = SC_BN * p.h;
++    const int per = N / blockDim.x;             // contiguous elements per thread
++    const int i0  = threadIdx.x * per;
++    uint32_t T = 0;
++    for (int bit = 31; bit >= 0; --bit) {
++        const uint32_t cand = T | (1u << bit);
++        if (threadIdx.x == 0) {
++            cnt = 0;
++        }
++        __syncthreads();
++        int cc = 0;
++        for (int e = 0; e < per; ++e) {
++            cc += od[i0 + e] >= cand;
++        }
++        if (cc) {
++            atomicAdd(&cnt, cc);
++        }
++        __syncthreads();
++        if (cnt >= nh) {
++            T = cand;
++        }
++        __syncthreads();
++    }
++    int ngt = 0, neq = 0;
++    for (int e = 0; e < per; ++e) {
++        ngt += od[i0 + e] >  T;
++        neq += od[i0 + e] == T;
++    }
++    int tot_gt, tot_eq;
++    sc_block_scan(ngt, scan, &tot_gt);
++    int eq_before = sc_block_scan(neq, scan, &tot_eq);
++    const int need_eq = nh - tot_gt;
++
++    // decide per element, then compact the kept positions in ascending order
++    uint32_t keep_bits = 0;  // per <= 32
++    int nk = 0;
++    for (int e = 0; e < per; ++e) {
++        const uint32_t v = od[i0 + e];
++        bool k = false;
++        if (v > T) {
++            k = true;
++        } else if (v == T) {
++            k = eq_before < need_eq;
++            ++eq_before;
++        }
++        if (k) {
++            keep_bits |= 1u << e;
++            ++nk;
++        }
++    }
++    int tot_k;
++    int out = sc_block_scan(nk, scan, &tot_k);
++    uint8_t * hg = hot + int64_t(g)*p.ncap + int64_t(s)*N;
++    int32_t * hi = hot_idx + (int64_t(g)*p.nsegcap + s)*nh;
++    for (int e = 0; e < per; ++e) {
++        const int li = i0 + e;
++        const bool k = (keep_bits >> e) & 1u;
++        hg[li] = k;
++        if (k) {
++            hi[out++] = s*N + li;
++            atomicAdd(&pcount[li / SC_BN], 1);
++        }
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        int off = 0;
++        for (int q = 0; q < p.G; ++q) {
++            const int pg = s*p.G + q;
++            hpc[int64_t(g)*p.npcap + pg] = pcount[q];
++            hpo[int64_t(g)*p.npcap + pg] = s*nh + off;
++            off += pcount[q];
++        }
++    }
++}
++
++// K2: page representatives over the non-hot keys: mean, peak (argmax k.mean), outlier (argmax |k-mean|^2)
++static __global__ void sc_page_rep(const half * K, const int64_t sk1, const int64_t sk3, const int32_t * pos, const int32_t * state,
++        const uint8_t * hot, float * prep, uint8_t * pvalid, const sc_params p) {
++    __shared__ float mu[SC_D];
++    __shared__ uint8_t hs[SC_BN];
++    __shared__ float bv[2][SC_BN];
++    __shared__ int   bi[2][SC_BN];
++    __shared__ int   nvalid;
++
++    const int pg = blockIdx.x;
++    const int g  = blockIdx.y;
++    const int tid = threadIdx.x; // 128 threads
++    const sc_call c = sc_get_call(pos, state, p);
++    if (!sc_new_far_page(pg, c, p)) {
++        return;
++    }
++    const half * Kp = K + g*sk3 + int64_t(pg)*SC_BN*sk1;
++    hs[tid] = hot[int64_t(g)*p.ncap + int64_t(pg)*SC_BN + tid];
++    if (tid == 0) {
++        nvalid = 0;
++    }
++    __syncthreads();
++    if (!hs[tid]) {
++        atomicAdd(&nvalid, 1);
++    }
++    __syncthreads();
++    const int64_t pi = int64_t(g)*p.npcap + pg;
++    if (nvalid == 0) {
++        if (tid == 0) {
++            pvalid[pi] = 0;
++        }
++        return;
++    }
++    {
++        float acc = 0.0f;
++        for (int r = 0; r < SC_BN; ++r) {
++            if (!hs[r]) {
++                acc += __half2float(Kp[int64_t(r)*sk1 + tid]);
++            }
++        }
++        mu[tid] = acc / nvalid;
++    }
++    __syncthreads();
++    {
++        const half2 * row = (const half2 *) (Kp + int64_t(tid)*sk1);
++        float dot = 0.0f, dist = 0.0f;
++        for (int d2 = 0; d2 < SC_D/2; ++d2) {
++            const float2 v = __half22float2(row[d2]);
++            dot += v.x*mu[2*d2] + v.y*mu[2*d2 + 1];
++            const float a = v.x - mu[2*d2], b = v.y - mu[2*d2 + 1];
++            dist += a*a + b*b;
++        }
++        const bool ok = !hs[tid];
++        bv[0][tid] = ok ? dot  : -INFINITY;
++        bv[1][tid] = ok ? dist : -INFINITY;
++        bi[0][tid] = ok ? tid : SC_BN;
++        bi[1][tid] = ok ? tid : SC_BN;
++    }
++    __syncthreads();
++    for (int st = SC_BN/2; st > 0; st >>= 1) {
++        if (tid < st) {
++            for (int w = 0; w < 2; ++w) {
++                const float v0 = bv[w][tid], v1 = bv[w][tid + st];
++                const int   i0 = bi[w][tid], i1 = bi[w][tid + st];
++                if (v1 > v0 || (v1 == v0 && i1 < i0)) {
++                    bv[w][tid] = v1;
++                    bi[w][tid] = i1;
++                }
++            }
++        }
++        __syncthreads();
++    }
++    float * out = prep + pi*3*SC_D;
++    out[0*SC_D + tid] = mu[tid];
++    out[1*SC_D + tid] = __half2float(Kp[int64_t(bi[0][0])*sk1 + tid]);
++    out[2*SC_D + tid] = __half2float(Kp[int64_t(bi[1][0])*sk1 + tid]);
++    if (tid == 0) {
++        pvalid[pi] = 1;
++    }
++}
++
++// K3: per unit (KV head g, query page t): query reps, page scores, top-x expansion pages
++static __global__ void sc_select(const float * Q, const int64_t sq1, const int64_t sq2, const int64_t sq3, const int32_t * pos,
++        const int32_t * state, const float * prep, const uint8_t * pvalid, uint8_t * sel, const sc_params p, const int npow2) {
++    extern __shared__ uint64_t sh_keys[];       // npow2 keys
++    __shared__ float part[8][SC_D];
++    __shared__ float qr[3][SC_D];
++    __shared__ float bv[2][1024];
++    __shared__ int   bi[2][1024];
++    __shared__ int   ncand;
++
++    const int u   = blockIdx.x;
++    const int g   = blockIdx.y;
++    const int tid = threadIdx.x; // 1024 threads
++    const sc_call c = sc_get_call(pos, state, p);
++    const int t = c.t0 + u;
++    if (t > c.t1 || !c.sparse_call) {
++        return;
++    }
++    const int Lp   = (max(t - p.W, 0) / p.G) * p.G;
++    const int used = max(Lp / p.G - 1, 0);
++    if (used == 0) {
++        return;
++    }
++    if ((int) (sc_hash32((uint32_t) p.seed, (uint32_t) g, (uint32_t) t) % 1024u) >= p.f) {
++        return;
++    }
++    const int r_lo = max(t*SC_BN, c.q_start) - c.q_start;
++    const int r_hi = min((t + 1)*SC_BN, c.kv_len) - c.q_start;
++    const int nr   = r_hi - r_lo;
++    const int nv   = nr * p.n_grp;          // vector v = j*nr + ri (head-major, as in the reference)
++    const float * Qg = Q + g*sq3;
++#define SC_QV(v) (Qg + int64_t((v) / nr)*sq2 + int64_t(r_lo + (v) % nr)*sq1)
++
++    {
++        const int d = tid % SC_D, hf = tid / SC_D;
++        float acc = 0.0f;
++        for (int v = hf; v < nv; v += (int) (blockDim.x / SC_D)) {
++            acc += SC_QV(v)[d];
++        }
++        part[hf][d] = acc;
++    }
++    __syncthreads();
++    if (tid < SC_D) {
++        float acc = 0.0f;
++        for (int q = 0; q < (int) (blockDim.x / SC_D); ++q) {
++            acc += part[q][tid];
++        }
++        qr[0][tid] = acc / nv;
++    }
++    __syncthreads();
++    {
++        float b0 = -INFINITY, b1 = -INFINITY;
++        int   i0 = INT_MAX,   i1 = INT_MAX;
++        // one warp per vector, lanes over dimensions
++        const int lane = tid % 32, warp = tid / 32, nw = blockDim.x / 32;
++        const float4 m4 = *(const float4 *) &qr[0][4*lane];
++        for (int v = warp; v < nv; v += nw) {
++            const float4 x4 = *(const float4 *) (SC_QV(v) + 4*lane);
++            float dot = x4.x*m4.x + x4.y*m4.y + x4.z*m4.z + x4.w*m4.w;
++            const float a0 = x4.x - m4.x, a1 = x4.y - m4.y, a2 = x4.z - m4.z, a3 = x4.w - m4.w;
++            float dist = a0*a0 + a1*a1 + a2*a2 + a3*a3;
++#pragma unroll
++            for (int o = 16; o > 0; o >>= 1) {
++                dot  += __shfl_xor_sync(0xFFFFFFFF, dot,  o);
++                dist += __shfl_xor_sync(0xFFFFFFFF, dist, o);
++            }
++            if (dot  > b0) { b0 = dot;  i0 = v; }
++            if (dist > b1) { b1 = dist; i1 = v; }
++        }
++        bv[0][tid] = lane == 0 ? b0 : -INFINITY; bi[0][tid] = lane == 0 ? i0 : INT_MAX;
++        bv[1][tid] = lane == 0 ? b1 : -INFINITY; bi[1][tid] = lane == 0 ? i1 : INT_MAX;
++    }
++    __syncthreads();
++    for (int st = blockDim.x/2; st > 0; st >>= 1) {
++        if (tid < st) {
++            for (int w = 0; w < 2; ++w) {
++                const float v0 = bv[w][tid], v1 = bv[w][tid + st];
++                const int   j0 = bi[w][tid], j1 = bi[w][tid + st];
++                if (v1 > v0 || (v1 == v0 && j1 < j0)) {
++                    bv[w][tid] = v1;
++                    bi[w][tid] = j1;
++                }
++            }
++        }
++        __syncthreads();
++    }
++    if (tid < SC_D) {
++        qr[1][tid] = SC_QV(bi[0][0])[tid];
++        qr[2][tid] = SC_QV(bi[1][0])[tid];
++    }
++#undef SC_QV
++    if (tid == 0) {
++        ncand = 0;
++    }
++    __syncthreads();
++
++    // pairs (query rep, key rep): 0 mean, 1 peak, 2 outlier
++    const int PQ[8] = {0, 1, 1, 1, 2, 0, 2, 2};
++    const int PK[8] = {1, 0, 1, 2, 1, 2, 0, 2};
++    for (int i = tid; i < npow2; i += blockDim.x) {
++        uint64_t key = ~uint64_t(0);
++        const int pg = i;
++        if (pg >= p.G && pg < Lp && pvalid[int64_t(g)*p.npcap + pg]) {
++            const float * kr = prep + (int64_t(g)*p.npcap + pg)*3*SC_D;
++            float dots[3][3];
++            for (int a = 0; a < 3; ++a) {
++                for (int b = 0; b < 3; ++b) {
++                    dots[a][b] = 0.0f;
++                }
++            }
++            for (int d = 0; d < SC_D; ++d) {
++                const float k0 = kr[d], k1 = kr[SC_D + d], k2 = kr[2*SC_D + d];
++                for (int a = 0; a < 3; ++a) {
++                    dots[a][0] += qr[a][d]*k0;
++                    dots[a][1] += qr[a][d]*k1;
++                    dots[a][2] += qr[a][d]*k2;
++                }
++            }
++            float sc = -INFINITY;
++            for (int e = 0; e < 8; ++e) {
++                sc = fmaxf(sc, dots[PQ[e]][PK[e]]);
++            }
++            key = (uint64_t(~sc_ord(sc)) << 32) | uint32_t(pg);
++            atomicAdd(&ncand, 1);
++        }
++        sh_keys[i] = key;
++    }
++    __syncthreads();
++    const int xt = min((p.x*(t + 1) + 500) / 1000, ncand);
++    if (xt <= 0) {
++        return;
++    }
++    sc_bitonic(sh_keys, npow2);
++    uint8_t * s = sel + (int64_t(g)*p.nunits + u)*p.npage;
++    for (int i = tid; i < xt; i += blockDim.x) {
++        s[sh_keys[i] & 0xFFFFFFFFu] = 1;
++    }
++}
++
++// K4: kept-key index list of every 8-query tile (union of its rows), in the flash attention sparse layout:
++// lists [H_kv][ntiles][nkvmax] (padding -1), then counts [H_kv][ntiles]
++static __global__ void sc_build_idx(const int32_t * pos, const int32_t * state, const uint8_t * sel,
++        const int32_t * hot_idx, const int32_t * hpc, const int32_t * hpo, int32_t * idx, const sc_params p) {
++    __shared__ int scan[256];
++    const int jt = blockIdx.x, g = blockIdx.y, tid = threadIdx.x; // 256 threads
++    const sc_call c = sc_get_call(pos, state, p);
++    const int64_t list = int64_t(g)*p.ntiles + jt;
++    int32_t * out = idx + list*p.nkvmax;
++    int32_t * counts = idx + int64_t(p.H_kv)*p.ntiles*p.nkvmax;
++
++    const int j0 = jt*SC_TILE;
++    const int j1 = min(j0 + SC_TILE, p.n_tok) - 1;
++    const int pmax = pos[j1];
++    const int t = pos[j0] / SC_BN;
++    const int Lp = (max(t - p.W, 0) / p.G) * p.G;
++    const bool sparse = c.sparse_call && pmax / SC_BN == t && Lp / p.G - 1 > 0;
++
++    int cnt;
++    if (!sparse) {
++        cnt = min(pmax + 1, p.nkvmax);
++        for (int k = tid; k < cnt; k += blockDim.x) {
++            out[k] = k;
++        }
++    } else {
++        const int N = SC_BN * p.G;
++        const int u = t - c.t0;
++        const uint8_t * sg = sel + (int64_t(g)*p.nunits + u)*p.npage;
++        const int32_t * hcg = hpc + int64_t(g)*p.npcap;
++        const int32_t * hog = hpo + int64_t(g)*p.npcap;
++        const int32_t * hig = hot_idx + int64_t(g)*p.nsegcap*(SC_BN*p.h);
++        const int np = Lp - p.G;
++        const int chunk = (np + blockDim.x - 1) / blockDim.x;
++        const int pb = p.G + tid*chunk;
++        const int pe = min(pb + chunk, Lp);
++        int local = 0;
++        for (int pg = pb; pg < pe; ++pg) {
++            local += sg[pg] ? SC_BN : hcg[pg];
++        }
++        int total;
++        int o = N + sc_block_scan(local, scan, &total);
++        for (int k = tid; k < N; k += blockDim.x) {
++            out[k] = k;
++        }
++        for (int pg = pb; pg < pe; ++pg) {
++            if (sg[pg]) {
++                for (int e = 0; e < SC_BN && o + e < p.nkvmax; ++e) {
++                    out[o + e] = pg*SC_BN + e;
++                }
++                o += SC_BN;
++            } else {
++                const int n = hcg[pg], b = hog[pg];
++                for (int e = 0; e < n && o + e < p.nkvmax; ++e) {
++                    out[o + e] = hig[b + e];
++                }
++                o += n;
++            }
++        }
++        const int lo = Lp * SC_BN;
++        const int base = N + total;
++        for (int k = lo + tid; k <= pmax; k += blockDim.x) {
++            if (base + k - lo < p.nkvmax) {
++                out[base + k - lo] = k;
++            }
++        }
++        cnt = min(base + pmax - lo + 1, p.nkvmax);
++    }
++    for (int k = cnt + tid; k < p.nkvmax; k += blockDim.x) {
++        out[k] = -1;
++    }
++    if (tid == 0) {
++        counts[list] = cnt;
++    }
++}
++
++static __global__ void sc_finalize(const int32_t * pos, int32_t * state, const sc_params p) {
++    const sc_call c = sc_get_call(pos, state, p);
++    state[0] = c.sparse_call ? max(c.used_max, c.s_done) : 0;
++}
++
++// persistent per-layer cache (hot flags/lists, per-page hot counts, page representatives, state)
++struct sc_cache {
++    int ncap = 0, H = 0, G = 0, h = 0;
++    uint8_t * hot = nullptr;
++    int32_t * hot_idx = nullptr;
++    int32_t * hpc = nullptr;
++    int32_t * hpo = nullptr;
++    float   * prep = nullptr;
++    uint8_t * pvalid = nullptr;
++    int32_t * state = nullptr;
++    uint8_t  * sel  = nullptr;   // per-call scratch, allocated at capacity to avoid pool growth (which stalls the stream)
++    float    * psum = nullptr;
++    uint32_t * dord = nullptr;
++};
++
++static std::unordered_map<int64_t, sc_cache> g_sc_caches;
++
++static sc_cache & sc_get_cache(int device, int seed, int ncap, int H, int G, int h, cudaStream_t stream) {
++    sc_cache & c = g_sc_caches[(int64_t(device) << 32) | uint32_t(seed)];
++    if (c.ncap == ncap && c.H == H && c.G == G && c.h == h) {
++        return c;
++    }
++    cudaStreamCaptureStatus cs;
++    CUDA_CHECK(cudaStreamIsCapturing(stream, &cs));
++    GGML_ASSERT(cs == cudaStreamCaptureStatusNone && "Sculpt cache allocation during CUDA graph capture");
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    for (void * ptr : {(void *) c.sel, (void *) c.psum, (void *) c.dord, (void *) c.hot, (void *) c.hot_idx, (void *) c.hpc, (void *) c.hpo, (void *) c.prep, (void *) c.pvalid, (void *) c.state}) {
++        if (ptr) {
++            CUDA_CHECK(cudaFree(ptr));
++        }
++    }
++    const int npcap = (ncap + SC_BN - 1) / SC_BN;
++    const int nsegcap = ncap / (SC_BN*G) + 1;
++    CUDA_CHECK(cudaMalloc(&c.hot,     size_t(H)*ncap));
++    CUDA_CHECK(cudaMalloc(&c.hot_idx, size_t(H)*nsegcap*SC_BN*h*sizeof(int32_t)));
++    CUDA_CHECK(cudaMalloc(&c.hpc,     size_t(H)*npcap*sizeof(int32_t)));
++    CUDA_CHECK(cudaMalloc(&c.hpo,     size_t(H)*npcap*sizeof(int32_t)));
++    CUDA_CHECK(cudaMalloc(&c.prep,    size_t(H)*npcap*3*SC_D*sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&c.pvalid,  size_t(H)*npcap));
++    CUDA_CHECK(cudaMalloc(&c.state,   4*sizeof(int32_t)));
++    CUDA_CHECK(cudaMalloc(&c.sel,  size_t(H)*SC_MAX_UNITS*npcap));
++    CUDA_CHECK(cudaMalloc(&c.psum, size_t(H)*npcap*SC_D*sizeof(float)));
++    CUDA_CHECK(cudaMalloc(&c.dord, size_t(H)*ncap*sizeof(uint32_t)));
++    CUDA_CHECK(cudaMemset(c.hot,    0, size_t(H)*ncap));
++    CUDA_CHECK(cudaMemset(c.pvalid, 0, size_t(H)*npcap));
++    CUDA_CHECK(cudaMemset(c.hpc,    0, size_t(H)*npcap*sizeof(int32_t)));
++    CUDA_CHECK(cudaMemset(c.state,  0, 4*sizeof(int32_t)));
++    c.ncap = ncap; c.H = H; c.G = G; c.h = h;
++    return c;
++}
++
++struct sc_kt { double ms[6] = {0}; ~sc_kt() { if (ms[5] > 0) fprintf(stderr, "sculpt_kernels_ms: memset %.1f summaries %.1f page_rep %.1f select %.1f build_idx %.1f finalize %.1f\n", ms[0], ms[1], ms[2], ms[3], ms[4], ms[5]); } };
++static sc_kt g_sc_kt;
++#define SC_T(i) do { if (sc_tim) { CUDA_CHECK(cudaStreamSynchronize(stream)); const auto tn = std::chrono::high_resolution_clock::now(); g_sc_kt.ms[i] += std::chrono::duration<double, std::milli>(tn - tp).count(); tp = tn; } } while (0)
++
++void ggml_cuda_op_sculpt_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * pos  = dst->src[2];
++
++    GGML_ASSERT(Q->ne[0] == SC_D);
++    const int32_t * op = (const int32_t *) dst->op_params;
++    GGML_ASSERT(op[0] == SC_BN);
++    static const bool sc_tim = getenv("GGML_CUDA_OP_TIMING") != nullptr;
++    auto tp = std::chrono::high_resolution_clock::now();
++
++    sc_params p;
++    p.G = op[1]; p.h = op[2]; p.W = op[3]; p.x = op[4]; p.f = op[5]; p.seed = op[6]; p.thr = op[7];
++    p.nkvmax = op[8];
++    p.ncap   = op[9];
++    p.n_kv   = (int) K->ne[1];
++    p.n_tok  = (int) Q->ne[1];
++    p.n_grp  = (int) Q->ne[2];
++    p.H_kv   = (int) K->ne[3];
++    p.npage  = (p.n_kv + SC_BN - 1) / SC_BN;
++    p.nunits = (p.n_tok + SC_BN - 1) / SC_BN + 1;
++    p.nseg   = p.n_kv / (SC_BN * p.G);
++    p.ntiles = (p.n_tok + SC_TILE - 1) / SC_TILE;
++    p.npcap  = (p.ncap + SC_BN - 1) / SC_BN;
++    p.nsegcap = p.ncap / (SC_BN*p.G) + 1;
++    GGML_ASSERT(p.ncap >= p.n_kv);
++    GGML_ASSERT(ggml_nelements(dst) == int64_t(p.H_kv)*p.ntiles*p.nkvmax + int64_t(p.H_kv)*p.ntiles);
++
++    int npow2 = 1;
++    while (npow2 < p.npage) {
++        npow2 <<= 1;
++    }
++    GGML_ASSERT(npow2 * sizeof(uint64_t) <= 16*1024 && "Sculpt: context too long for the selection kernel (max 256K)");
++    const int N = SC_BN * p.G;
++    GGML_ASSERT(N % 1024 == 0 && N / 1024 <= 32 && N*sizeof(uint32_t) + 1024*sizeof(int) <= 48*1024);
++    GGML_ASSERT(p.G <= 64);
++
++    cudaStream_t stream = ctx.stream();
++    sc_cache & cache = sc_get_cache(ctx.device, p.seed, p.ncap, p.H_kv, p.G, p.h, stream);
++
++    GGML_ASSERT(p.nunits <= SC_MAX_UNITS);
++    uint8_t * sel = cache.sel;
++    CUDA_CHECK(cudaMemsetAsync(sel, 0, size_t(p.H_kv)*p.nunits*p.npage, stream));
++    SC_T(0);
++
++    const half * Kd = (const half *) K->data;
++    const int64_t sk1 = K->nb[1] / sizeof(half);
++    const int64_t sk3 = K->nb[3] / sizeof(half);
++    GGML_ASSERT(K->nb[1] % 4 == 0);
++    const float * Qd = (const float *) Q->data;
++    const int64_t sq1 = Q->nb[1] / sizeof(float);
++    const int64_t sq2 = Q->nb[2] / sizeof(float);
++    const int64_t sq3 = Q->nb[3] / sizeof(float);
++    const int32_t * pd = (const int32_t *) pos->data;
++
++    if (p.nseg > 1) {
++        sc_page_sum<<<dim3(p.npage, p.H_kv), SC_D, 0, stream>>>(Kd, sk1, sk3, pd, cache.state, cache.psum, p);
++        sc_seg_dist<<<dim3(p.npage, p.H_kv), SC_BN, 0, stream>>>(Kd, sk1, sk3, pd, cache.state, cache.psum, cache.dord, p);
++        sc_seg_hot<<<dim3(p.nseg, p.H_kv), 1024, N*sizeof(uint32_t) + 1024*sizeof(int), stream>>>(cache.dord, pd, cache.state,
++            cache.hot, cache.hot_idx, cache.hpc, cache.hpo, p);
++        CUDA_CHECK(cudaGetLastError());
++        SC_T(1);
++        sc_page_rep<<<dim3(p.npage, p.H_kv), SC_BN, 0, stream>>>(Kd, sk1, sk3, pd, cache.state, cache.hot, cache.prep, cache.pvalid, p);
++        CUDA_CHECK(cudaGetLastError());
++        SC_T(2);
++        sc_select<<<dim3(p.nunits, p.H_kv), 1024, npow2*sizeof(uint64_t), stream>>>(Qd, sq1, sq2, sq3, pd, cache.state,
++            cache.prep, cache.pvalid, sel, p, npow2);
++        CUDA_CHECK(cudaGetLastError());
++        SC_T(3);
++    }
++    sc_build_idx<<<dim3(p.ntiles, p.H_kv), 256, 0, stream>>>(pd, cache.state, sel, cache.hot_idx, cache.hpc, cache.hpo,
++        (int32_t *) dst->data, p);
++    CUDA_CHECK(cudaGetLastError());
++    SC_T(4);
++    sc_finalize<<<1, 1, 0, stream>>>(pd, cache.state, p);
++    CUDA_CHECK(cudaGetLastError());
++    SC_T(5);
++}
+diff --git a/ggml/src/ggml-cuda/sculpt.cuh b/ggml/src/ggml-cuda/sculpt.cuh
+new file mode 100644
+index 0000000..4b5c7c5
+--- /dev/null
++++ b/ggml/src/ggml-cuda/sculpt.cuh
+@@ -0,0 +1,6 @@
++#pragma once
++
++#include "common-context.cuh"
++
++// SculptAttention mask builder, see ggml_sculpt_mask in ggml.h
++void ggml_cuda_op_sculpt_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 741da34..27ed27b 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -1109,6 +1109,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "DSV4_HC_PRE",
+     "DSV4_HC_POST",
+     "TOP_K_MASK",
++    "SCULPT_MASK",
+ 
+     "UNARY",
+ 
+@@ -1130,7 +1131,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
+     "SIGMOID_BACK",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "none",
+@@ -1226,6 +1227,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "dsv4_hc_pre(x, weights)",
+     "dsv4_hc_post(x, residual, post, comb)",
+     "top_k_mask(mask, top_k, score, blocks, extra)",
++    "sculpt_idx(q, k, pos)",
+ 
+     "unary(x)",
+ 
+@@ -1247,7 +1249,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
+     "sigmoid_back(x)",
+ };
+ 
+-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
++static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+ 
+ static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
+ 
+@@ -5584,7 +5586,8 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
+ 
+     if (mask) {
+         GGML_ASSERT(mask->type == GGML_TYPE_F16);
+-        GGML_ASSERT(ggml_is_contiguous(mask));
++        // a zero dim-3 stride broadcasts one mask to all streams (SculptAttention KV-head streams)
++        GGML_ASSERT(ggml_is_contiguous(mask) || (mask->nb[3] == 0 && mask->nb[0] == ggml_type_size(mask->type)));
+         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
+ 
+         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
+@@ -6912,6 +6915,39 @@ struct ggml_tensor * ggml_top_k_mask(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_sculpt_mask(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * q,
++        struct ggml_tensor  * k,
++        struct ggml_tensor  * pos,
++        int32_t               seg_pages,
++        int32_t               hot_pages,
++        int32_t               local_pages,
++        int32_t               x_permille,
++        int32_t               f_per1024,
++        int32_t               seed,
++        int32_t               dense_kv_threshold,
++        int32_t               n_kv_max,
++        int32_t               kv_cap) {
++    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && pos->type == GGML_TYPE_I32);
++    GGML_ASSERT(q->ne[0] == k->ne[0] && q->ne[3] == k->ne[3] && k->ne[2] == 1 && pos->ne[0] == q->ne[1]);
++    GGML_ASSERT(q->nb[0] == sizeof(float) && k->nb[0] == ggml_type_size(GGML_TYPE_F16));
++    GGML_ASSERT(hot_pages >= 1 && seg_pages >= 2 && local_pages >= 0 && n_kv_max > 0 && kv_cap >= k->ne[1]);
++
++    const int64_t n_lists = ((q->ne[1] + 7)/8) * k->ne[3];
++    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_lists*n_kv_max + n_lists);
++
++    const int32_t params[] = { 128, seg_pages, hot_pages, local_pages, x_permille, f_per1024, seed, dense_kv_threshold, n_kv_max, kv_cap };
++    ggml_set_op_params(result, params, sizeof(params));
++
++    result->op     = GGML_OP_SCULPT_MASK;
++    result->src[0] = q;
++    result->src[1] = k;
++    result->src[2] = pos;
++
++    return result;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ 
+ struct ggml_hash_set ggml_hash_set_new(size_t size) {
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index f4051ca..76936aa 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3082,6 +3082,7 @@ ggml_tensor * llm_graph_context::build_inp_pos() const {
+     cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, (int64_t)n_tokens*hparams.n_pos_per_embd());
+     ggml_set_input(cur);
+     cb(cur, "inp_pos", -1);
++    sculpt_pos = cur;
+ 
+     res->add_input(std::move(inp));
+ 
+@@ -3836,6 +3837,113 @@ ggml_tensor * llm_graph_context::build_attn(
+     return cur;
+ }
+ 
++// ---------------------------------------------------------------------------------------------------------------------
++// SculptAttention for the global (non-SWA) layers of an iswa model. Opt-in: LLAMA_SCULPT=1 (default off).
++// Optional env: LLAMA_SCULPT_X (x_permille, default 60), LLAMA_SCULPT_F (f_per1024, default 512),
++// LLAMA_SCULPT_THR (dense_kv_threshold, default 16384), LLAMA_SCULPT_MIN_TOKENS (default 64, smaller ubatches stay dense).
++// The KV heads are moved to the stream dimension so that each KV head gets its own sparse mask; the flash attention
++// sparse path then gathers only the kept keys.
++struct llama_sculpt_cfg {
++    bool enabled = false;
++    int  x = 60, f = 512, thr = 16384, min_tokens = 64;
++    int  G = 32, h = 1, W = 8;
++};
++
++static const llama_sculpt_cfg & llama_sculpt_get_cfg() {
++    static const llama_sculpt_cfg cfg = [] {
++        llama_sculpt_cfg c;
++        auto geti = [](const char * name, int def) {
++            const char * v = getenv(name);
++            return v ? atoi(v) : def;
++        };
++        c.enabled    = geti("LLAMA_SCULPT", 0) != 0;
++        c.x          = geti("LLAMA_SCULPT_X", c.x);
++        c.f          = geti("LLAMA_SCULPT_F", c.f);
++        c.thr        = geti("LLAMA_SCULPT_THR", c.thr);
++        c.min_tokens = geti("LLAMA_SCULPT_MIN_TOKENS", c.min_tokens);
++        if (c.enabled) {
++            LLAMA_LOG_INFO("%s: SculptAttention ON for global layers: x=%d/1000 f=%d/1024 thr=%d G=%d h=%d W=%d min_tokens=%d\n",
++                __func__, c.x, c.f, c.thr, c.G, c.h, c.W, c.min_tokens);
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++// q: [D, n_head, n_tokens] f32, k/v: KV cache views [D, n_head_kv, n_kv, 1]. Returns [D*n_head, n_tokens] or nullptr.
++static ggml_tensor * llama_build_attn_sculpt(
++        const llm_graph_context & gctx, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, ggml_tensor * kq_mask,
++        float kq_scale, int il) {
++    const auto & cfg = llama_sculpt_get_cfg();
++    ggml_context * ctx0 = gctx.ctx0;
++    const auto & hparams = gctx.hparams;
++
++    const int64_t D      = q->ne[0];
++    const int64_t n_head = q->ne[1];
++    const int64_t n_tok  = q->ne[2];
++    const int64_t H_kv   = k->ne[1];
++    const int64_t n_kv   = k->ne[2];
++
++    if (!cfg.enabled || !gctx.cparams.flash_attn || gctx.sculpt_pos == nullptr || gctx.sculpt_pos->ne[0] != n_tok ||
++        D != 128 || k->ne[3] != 1 || k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16 || q->type != GGML_TYPE_F32 ||
++        kq_mask == nullptr || kq_mask->type != GGML_TYPE_F16 || kq_mask->ne[2] != 1 || kq_mask->ne[3] != 1 ||
++        n_tok < cfg.min_tokens || n_head % H_kv != 0 || v->nb[1] > v->nb[2] ||
++        hparams.attn_soft_cap || hparams.f_max_alibi_bias != 0.0f) {
++        if (cfg.enabled && getenv("LLAMA_SCULPT_DEBUG")) {
++            fprintf(stderr, "sculpt: skip il=%d fa=%d pos=%p D=%lld n_tok=%lld n_kv=%lld H_kv=%lld ktype=%d vtype=%d qtype=%d mask=%p mtype=%d mne=%lld,%lld,%lld,%lld\n", il, (int) gctx.cparams.flash_attn, (void *) gctx.sculpt_pos,
++                (long long) D, (long long) n_tok, (long long) n_kv, (long long) H_kv, (int) k->type, (int) v->type, (int) q->type, (void *) kq_mask,
++                kq_mask ? (int) kq_mask->type : -1, kq_mask ? (long long) kq_mask->ne[0] : 0LL, kq_mask ? (long long) kq_mask->ne[1] : 0LL, kq_mask ? (long long) kq_mask->ne[2] : 0LL, kq_mask ? (long long) kq_mask->ne[3] : 0LL);
++        }
++        return nullptr;
++    }
++    const int64_t n_grp = n_head / H_kv;
++    if (getenv("LLAMA_SCULPT_DEBUG")) {
++        fprintf(stderr, "sculpt: ACTIVE il=%d n_tok=%lld n_kv=%lld H_kv=%lld n_grp=%lld\n", il, (long long) n_tok, (long long) n_kv, (long long) H_kv, (long long) n_grp);
++    }
++
++    // K/V: [D, n_kv, 1, H_kv] (KV head as stream)
++    ggml_tensor * k4 = ggml_view_4d(ctx0, k, D, n_kv, 1, H_kv, k->nb[2], k->nb[2]*n_kv, k->nb[1], 0);
++    ggml_tensor * v4 = ggml_view_4d(ctx0, v, D, n_kv, 1, H_kv, v->nb[2], v->nb[2]*n_kv, v->nb[1], 0);
++    // Q: [D, n_tok, n_grp, H_kv], head h = g*n_grp + j
++    ggml_tensor * q4 = ggml_view_4d(ctx0, q, D, n_tok, n_grp, H_kv, q->nb[2], q->nb[1], q->nb[1]*n_grp, 0);
++
++    // per-row bound on kept keys: header + hot keys + expansion pages + local window; whole-dense rows (kv_len <= thr,
++    // or no far segment yet) need up to thr + 256 or (W + 2G)*128 keys. Sized from the cache capacity so that the
++    // index tensor keeps one size across micro-batches (a changing size forces a compute-buffer reallocation each time).
++    const int64_t kv_cap = k->view_src ? k->view_src->ne[1] : n_kv;
++    const int64_t BN = 128, N = BN*cfg.G;
++    int64_t bound = N + (kv_cap/N + 1)*BN*cfg.h + ((int64_t(cfg.x)*(kv_cap/BN + 1) + 500)/1000 + 1)*BN + (cfg.W + cfg.G + 1)*BN;
++    bound = std::max<int64_t>(bound, std::min<int64_t>(kv_cap, cfg.thr + 256));
++    bound = std::max<int64_t>(bound, (cfg.W + 2*cfg.G)*BN);
++    const int64_t n_kv_max_query = (bound + 7)/8;      // the wide sparse tile (8 queries) holds 8*n_kv_max_query
++    const int64_t n_kv_max_list  = 8*n_kv_max_query;
++
++    ggml_tensor * sidx = ggml_sculpt_mask(ctx0, q4, k4, gctx.sculpt_pos,
++        cfg.G, cfg.h, cfg.W, cfg.x, cfg.f, /*seed =*/ il, cfg.thr, (int32_t) n_kv_max_list, (int32_t) kv_cap);
++    gctx.cb(sidx, "sculpt_idx", il);
++
++    // the dense causal mask, broadcast to the KV-head streams (values are read through the index lists)
++    // the broadcast view is taken of a device copy: a view of the host input would be copied by the scheduler with a
++    // size that changes every micro-batch and force a compute-buffer reallocation each time
++    if (gctx.sculpt_mask_in != kq_mask) {
++        gctx.sculpt_mask_in  = kq_mask;
++        gctx.sculpt_mask_dev = ggml_cont(ctx0, kq_mask);
++    }
++    ggml_tensor * mdev  = gctx.sculpt_mask_dev;
++    ggml_tensor * mask4 = ggml_view_4d(ctx0, mdev, mdev->ne[0], mdev->ne[1], 1, H_kv, mdev->nb[1], mdev->nb[2], 0, 0);
++
++    ggml_tensor * cur = ggml_flash_attn_ext(ctx0, q4, k4, v4, mask4, kq_scale, 0.0f, 0.0f);
++    ggml_flash_attn_ext_set_n_kv_max(cur, (int32_t) n_kv_max_query);
++    cur->src[8] = sidx;
++    ggml_prec_set_acc(cur, GGML_PREC_F32);
++    gctx.cb(cur, "sculpt_fattn", il);
++
++    // [D, n_grp, n_tok, H_kv] -> [D, n_grp, H_kv, n_tok] -> [D*n_head, n_tok]
++    cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 0, 1, 3, 2));
++    cur = ggml_reshape_2d(ctx0, cur, D*n_head, n_tok);
++    return cur;
++}
++
+ // the iswa build_attn with the KQ mask and kv_rows given by the caller, which has to keep them in sync
+ static ggml_tensor * build_attn_iswa_impl(
+         const llm_graph_context & gctx,
+@@ -3918,8 +4026,15 @@ static ggml_tensor * build_attn_iswa_impl(
+     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+ 
+-    ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
++    ggml_tensor * cur = nullptr;
++    if (!is_swa && !use_kv_cur && !kv_rows && !bias && !sinks && !v_mla && !k_rot && !v_rot &&
++            !mctx_cur->get_k_scale(il) && !mctx_cur->get_v_scale(il)) {
++        cur = llama_build_attn_sculpt(gctx, q, k, v, kq_mask, kq_scale, il);
++    }
++    if (!cur) {
++    cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
+             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
++    }
+     gctx.cb(cur, "kqv_out", il);
+ 
+     if (v_rot) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index b830d50..30bdda9 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1357,6 +1357,11 @@ struct llm_graph_context {
+ 
+     ggml_tensor * build_inp_pos() const;
+ 
++    // SculptAttention: positions of the current ubatch (set by build_inp_pos)
++    mutable ggml_tensor * sculpt_pos = nullptr;
++    mutable ggml_tensor * sculpt_mask_in  = nullptr; // KQ mask input seen last, and its device copy (one per graph)
++    mutable ggml_tensor * sculpt_mask_dev = nullptr;
++
+     // applies the RoPE of layer il, cur is returned as is if the layer has none
+     ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;
+ 

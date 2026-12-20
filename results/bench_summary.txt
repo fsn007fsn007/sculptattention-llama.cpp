@@ -1,0 +1,28 @@
+bench P=32768 dense exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |         pp32768 |       3475.46 ± 0.00 |
+bench P=32768 sculpt exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |         pp32768 |       3453.74 ± 0.00 |
+bench P=65536 dense exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |         pp65536 |       3236.09 ± 0.00 |
+bench P=65536 sculpt exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |         pp65536 |       3452.15 ± 0.00 |
+bench P=131072 dense exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |        pp131072 |       2857.29 ± 0.00 |
+bench P=131072 sculpt exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |        pp131072 |       3387.85 ± 0.00 |
+bench P=196608 dense exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |        pp196608 |       2557.69 ± 0.00 |
+bench P=196608 sculpt exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |        pp196608 |       3318.04 ± 0.00 |
+bench P=262144 dense exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |        pp262144 |       2315.84 ± 0.00 |
+bench P=262144 sculpt exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |   1 |        pp262144 |       3248.58 ± 0.00 |
+bench P=131072 ub=1024 dense exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |     1024 |   1 |        pp131072 |       2863.23 ± 0.00 |
+bench P=131072 ub=1024 sculpt exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |     1024 |   1 |        pp131072 |       3410.62 ± 0.00 |
+bench P=131072 ub=2048 dense exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |     2048 |   1 |        pp131072 |       2783.21 ± 0.00 |
+bench P=131072 ub=2048 sculpt exit=0
+| muse-glimmer 30B IQ2_M - 2.7 bpw |  11.40 GiB |    27.85 B | CUDA       |  99 |     2048 |   1 |        pp131072 |       3304.76 ± 0.00 |
